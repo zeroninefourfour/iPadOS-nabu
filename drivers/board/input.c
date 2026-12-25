@@ -193,9 +193,12 @@ hakios_touch_set_display(uint32_t w, uint32_t h, uint32_t pw, uint32_t ph)
 }
 
 /*
- * The way out when nothing else is at hand: five fingers held on the screen for a second and a
- * half end the run -- control goes back to the loader, as when loader_return_after expires.
- * Only a driver's fingers count, not samples a program writes to the device.
+ * Boot-arg touch_exit=1: the way out when nothing else is at hand -- five fingers held on the
+ * screen for a second and a half end the run, control goes back to the loader as when
+ * loader_return_after expires (the USB oem stop and reboot commands do the same and always stay
+ * available). Off by default: five contacts arrive during ordinary two-handed use and ended
+ * sessions that were not meant to end. Only a driver's fingers count, not samples a program
+ * writes to the device.
  */
 #define EXIT_FINGERS    5
 #define EXIT_HOLD_MS    1500
@@ -377,5 +380,10 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
-	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	{
+		uint32_t touch_exit = 0;
+
+		if (PE_parse_boot_argn("touch_exit", &touch_exit, sizeof(touch_exit)) && touch_exit == 1)
+			exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	}
 }
