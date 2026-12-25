@@ -241,6 +241,21 @@ boot_menu_vol_up_held(void)
 	return smb5_read(&boot_menu_vol_up, 0x10, &status, 1) && !(status & 1u);
 }
 
+/* Draw/erase the on-screen hint while the menu key window is open: the window is
+   only a few seconds and otherwise invisible, so nobody can time a press into it. */
+static void
+boot_menu_hint(int on)
+{
+	static const char hint[] = "VOL+ FOR MENU";
+	uint32_t scale = boot_menu_scale(), w = (uint32_t)(sizeof(hint) - 1) * 6 * scale;
+	uint32_t y = SCREEN.height - 30 * scale;
+
+	if (SCREEN.base == 0) return;
+	offmode_rect(0, y - 6 * scale, SCREEN.width, 20 * scale, 0x00000000);
+	if (on)
+		offmode_text(hint, SCREEN.width / 2 - w / 2, y, scale, 0x0034c759);
+}
+
 static int
 boot_menu_requested(void)
 {
@@ -255,17 +270,26 @@ boot_menu_requested(void)
 	    (id[1] < 0x10 || id[1] > 0x13) || !smb5_read(&boot_menu_vol_up, 0x40, config, 7) ||
 	    (config[0] & 3u) != 0 || (config[2] & 7u) >= 4 || !(config[6] & 0x80u)) {
 		boot_menu_vol_up.found = 0;
+		print("bootmenu: vol-up PMIC channel unusable, key events only\n");
 	}
+	boot_menu_hint(1);
 	do {
 		efi_input_key key;
-		if (!EFI_ERROR(keys->read_key_stroke(keys, &key)) && key.scan_code == OFFMODE_SCAN_UP) return 1;
+		if (!EFI_ERROR(keys->read_key_stroke(keys, &key)) && key.scan_code == OFFMODE_SCAN_UP) {
+			print("bootmenu: volume up key seen, showing the menu\n");
+			return 1;
+		}
 		if (boot_menu_vol_up_held()) {
-			if (++held == 2) return 1;
+			if (++held == 2) {
+				print("bootmenu: volume up held, showing the menu\n");
+				return 1;
+			}
 		} else {
 			held = 0;
 		}
 		BS->stall(10000);
 	} while (READ_SYSREG(CNTVCT_EL0) - start < freq * BOOT_MENU_WINDOW_MS / 1000);
+	boot_menu_hint(0);
 	return 0;
 }
 
