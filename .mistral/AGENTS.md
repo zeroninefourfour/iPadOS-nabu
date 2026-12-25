@@ -244,9 +244,19 @@ Benchmark harness (automated gestures, no human needed):
   a physical power-cycle. Keep commands short; never let a timeout kill a transfer mid-stream.
 - **Charging (2026-12-25)**: ABL `off-mode-charge:0` (never charges while off); PC port = SDP =
   500 mA hard limit; the system's GPU never sleeps, so booting at low battery with a charger
-  connected drains. Fixed in the loader (commit `5772e8ad`, on boot_a as `build/hakios-loader1.img`):
-  ≤15% + charger → loader's own charging screen first (Vol+ starts the system). **Android is alive
-  in slot _b** — boot menu (hold Vol+, 3 s window) → ANDROID dual-boots.
+  connected drains. Fixed in the loader (commits `5772e8ad` + `f5dbe35d`): ≤15% + charger →
+  loader's own charging screen first (Vol+ starts the system); boot-menu key window 3 s with a
+  visible on-screen "VOL+ FOR MENU" hint.
+- **Dual-boot layout (final, 2026-12-25 night)**: slot **a = EvolutionX 17.0 Android** (user
+  re-flashed via `Auto-Installer_EvolutionX-17.0-..._FASTBOOT_RECOVERY/install_Evolution_X_linux.sh`;
+  that script wipes userdata + flashes super but never repartitions, so the HakiOS partitions
+  survive ROM flashes). Slot **b = HakiOS** (`build/hakios-loader2.img`). Default active slot = a.
+  Switching: `fastboot --set-active=a|b` from a host in ABL fastboot (xnuloader fastboot does NOT
+  support slots — "Device does not support slots"); from HakiOS, the loader menu (press Vol+ when
+  the "VOL+ FOR MENU" hint shows) → ANDROID switches to slot a and reboots. HakiOS system/data
+  live on hakios_system (sda32) + hakios_data (sda33), untouched by ROM flashes. The old
+  EvolutionX install had hung at the Mi logo (custom "-dirty" kernel 4.14.357 built 2026-11-16);
+  super's _b logical partitions were all empty (num_extents=0) — the re-flash fixed both.
 - `fastboot boot` does not work from the xnuloader state (`unknown command`): `fastboot reboot
   bootloader` first, wait for serial `1e23747a`, then `fastboot boot`.
 - TWRP recovery image: `~/Downloads/V4-MODDED-TWRP-WINDOWS.img`; adb shell is root.
