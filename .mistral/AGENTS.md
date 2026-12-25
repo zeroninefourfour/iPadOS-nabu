@@ -37,6 +37,48 @@ Last updated: 2026-12-25.
 - CoreAnimation compute kernels are refused (tile shaders/imageblock): `VarianceSharpening` ×16,
   `relightFullsizeInput`, `stationaryFusion` — fallback cost not yet measured.
 
+## SMOKING GUN (2026-12-25, diagnostic patch + profile3 boot — commit "metal: log the UBWC verdict…")
+
+A boot-arg-gated print in `-newTextureWithDescriptor:` (HakiosMetalCA.m, after the `memoryless`
+line, fires under any `metal_fps` arg, ≥500k px, cap 60) logs size/format/usage/storage/verdict.
+Profile3 boot (`logs/profile3.log`) showed, 57 times:
+
+```
+fps: a texture of 1600x2560, format 80, usage 0x5, storage 3 memoryless: linear
+fps: a texture of 1600x2560, format 105, usage 0x5, storage 3 memoryless: linear
+```
+
+Format numbers are Metal raw values (plugin enum mirrors them): **80 = BGRA8Unorm (4 B/px),
+105 = RG32Float (8 B/px)**, 115 = RGBA16Float, 70 = RGBA8Unorm. usage 0x5 = ShaderRead|RenderTarget
+(exactly what the RT branch of `hm_compress` requires), storage 3 = Memoryless. **The window
+server's main-pass full-screen attachment fails `hm_compress` ONLY on the `storageMode == Private`
+requirement** — format, size and usage all pass. It is served linear from the memoryless pool
+(`hm_memoryless_take`/`hm_memoryless_give`, CA.m:4467+, keyed by {type,format,width,height,levels,
+usage}, linear-sized via `hm_memoryless_size`, handed out uncleared). ~16.4 MB written per frame
+(BGRA8) plus blend reads — the per-frame bandwidth floor.
+
+Other verdicts seen: 960x540/1280x720/1920x1080 format 10 usage 0x3 (ShaderRead|ShaderWrite)
+storage 2 (Private) → linear, correctly (compute writes to compressed are refused);
+1600x2560 format 204 usage 0x1 storage 0 (Shared) → linear (format not in the ShaderRead+Shared list).
+
+## M1 scope (final, derived from the smoking gun)
+
+1. `hm_compress` (CA.m:4402-4421): allow `MTLStorageModeMemoryless` in the RT branch, behind a new
+   boot arg (e.g. `metal_ubwc_memoryless=1`, default off) for A/B and revert. Rationale: the Private
+   requirement exists because the CPU must never read a compressed texture; memoryless textures are
+   never CPU-read either (contents undefined), so the rationale carries over.
+2. **The memoryless pool must learn UBWC** — required, not optional: if hm_compress passes for a
+   memoryless descriptor, the branch chain reaches `hakios_metal_texture_new_compressed` = a FRESH
+   allocation every frame, recreating the 350 MB/2 s churn the pool exists to prevent (author's
+   comment CA.m:4425+). So: pool key gains the compressed bit; `hm_memoryless_size` gains a UBWC
+   variant (fdl6_layout size); on take of a kept UBWC texture, CPU-zero the flag region
+   ([0, fdl_surface_offset) — same as texture.cpp:426-431 at creation) because pool memory is handed
+   out dirty; the kept `hakios_metal_texture*` carries its ubwc_ metadata across recycling already.
+3. Draw path needs NO change (already honors `Texture::compressed()` incl. `RB_RENDER_CNTL.FLAG_MRTS`).
+4. Validate: boot with the new arg + `metal_fps=draws gpu_log=1 touch_lat=1` + rc.jobs.fps root;
+   check the verdict lines flip to "compressed (UBWC)", benchmark vs baseline (53-55 fps / 7-10 gaps
+   @12-swipe burst), and eyeball correctness (user) — screenshots are broken (loader bug).
+
 ## Research update 2026-12-25 (4 explore sub-agents + own reading): THE PLUMBING ALREADY EXISTS
 
 The UBWC render-target path is **already implemented end-to-end** in the plugin — M1 is not
@@ -87,28 +129,15 @@ policy safely":
   `hakios_metal_cb_pass_sysmem_why()` captures per-pass sysmem refusal reasons (stored in
   `slowest[].why` but NOT printed in the "frame sampled" line — small print-side gap).
 
-## The plan (revised 2026-12-25 evening, supersedes the earlier milestone list)
+## The plan (revised 2026-12-25 evening; step 1 DONE — see SMOKING GUN above; execute M1 scope next)
 
-**Step 1 (now, no code change): instrumented profile boot.** Build a test image = daily config +
-`metal_fps=draws`, root image with `RC_JOBS=darwin/userland/rc.jobs.fps` (automated swipes/taps =
-reproducible load incl. app open → 20+ pass buffers → per-draw listings). Boot it (autonomous
-testing authorized by user 2026-12-25; `fastboot boot` is ephemeral — `boot_a` keeps the daily
-image, plain `fastboot reboot` restores it). Capture `logs/profile.log.live.*` snapshots, analyze
-with `darwin/tools/frames.py` + grep `timeline:`/`frame sampled` lines. Questions to answer:
-which targets do the 7-8 ms passes write into (compressed or linear), which programs dominate,
-what the wallpaper 13.5 ms shader is.
+~~Step 1 (instrumented profile boot)~~ **DONE** — three autonomous profile boots ran
+(`logs/profile.log`, `logs/profile2.log`, `logs/profile3.log`; the diagnostic patch went in before
+the third). frames.py numbers stayed consistent with baseline (54.6 fps / 9 gaps @12-swipe burst,
+20 fps vertical swipes); per-draw program timings still only print for 20+ pass buffers (app
+open/close) which the automated gestures never triggered, and GMEM passes list per-draw as 0 us.
+The texture-verdict print is what cracked the case (see SMOKING GUN).
 
-**Step 2: based on step-1 data, widen `hm_compress` policy safely** (the likely candidates:
-RT|ShaderWrite targets that are only ever drawn into — needs a guard since compute writes to
-compressed are refused; memoryless main-pass attachments — check whether the recycled pool memory
-(`hm_memoryless_take`, CA.m:4425+) could host a UBWC layout with flag region zeroing; the
-window-server main pass RGBA16F attachment is the suspected 33 MB/frame writer). Any widening
-gets a boot arg so it can be A/B'd and reverted (`metal_noubwc` already exists as the off switch).
-
-**Step 3: print-side gap** — add the captured `slowest[].why` (sysmem refusal reason) and
-target compressed-ness to the "frame sampled" line (CA.m:7860-7868) so future logs self-explain.
-
-**Later stages (unchanged):** async pipeline compilation; consulting Apple's binary archives;
 seed coverage expansion via rc.jobs.fps + pull=1; purgeable textures; thermal evaluation;
 wallpaper ALU shader cost (13.5 ms at 400x640) and game sysmem passes (9.7 ms) as separate items.
 Depth/stencil GMEM stays deprioritized.
