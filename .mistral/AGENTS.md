@@ -37,35 +37,81 @@ Last updated: 2026-12-25.
 - CoreAnimation compute kernels are refused (tile shaders/imageblock): `VarianceSharpening` ×16,
   `relightFullsizeInput`, `stationaryFusion` — fallback cost not yet measured.
 
-## The plan (agreed 2026-12-25: skip a dedicated profiling boot; fold `metal_fps=draws` into the first UBWC test boot)
+## Research update 2026-12-25 (4 explore sub-agents + own reading): THE PLUMBING ALREADY EXISTS
 
-**Milestone 1 (1–2 days): one offscreen color render target on UBWC.**
-1. Extend the UBWC layout allocation (`components/metal/plugin/src/texture.cpp`, the `desc.compressed`
-   path at ~line 391: `l.ubwc = true`, `TILE6_3`, `fdl6_layout`) to render-target usage; formats
-   limited to RGBA8/BGRA8 like the existing compressed path. Texture already carries UBWC flag
-   geometry (`ubwcOffset_`, `ubwcPitch_`, `ubwcLayerSize_`, `ubwcLogW_/H_`).
-2. Draw-pass write path: program the UBWC flag buffer + dst registers when rendering into a UBWC
-   target (`components/metal/plugin/src/fake_gpu.cpp:967` has the `A6XX_RB_2D_DST_INFO_FLAGS` UBWC-dst
-   detection to learn from). Note the existing refusal: "a kernel stores through linear rows alone on
-   this GPU" — compute writes stay uncompressed for now.
-3. Sample-side resolve (hardware decompresses inline; driver must emit matching descriptors).
-4. Kernel side: confirm flag-buffer memory allocation in `drivers/board/adreno.c`.
-Exit criterion: drawn-into + sampled-back correctness AND a benchmark A/B number vs the baseline above.
+The UBWC render-target path is **already implemented end-to-end** in the plugin — M1 is not
+"build plumbing" but "find which big passes still render into linear targets, why, and widen the
+policy safely":
 
-**Milestone 2: CoreAnimation compose targets** (the 1600x2560 full-screen passes) on UBWC — the real
-win: pass time roughly proportional to bytes if bandwidth-bound (8 ms → 2–4 ms expected), plus lower
-DRAM power → less heat → less thermal throttling.
+- **Policy gate**: `hm_compress()` in `components/metal/plugin/plugin/HakiosMetalCA.m:4402-4421`
+  (boot arg `metal_noubwc` disables all; `metal_ubwc_view=0` disables PixelFormatView). Gates:
+  2D/1-level/1-sample, format list (RGBA8/BGRA8 ±sRGB, BGRA10_XR/BGR10_XR ±sRGB, RGBA16Float),
+  ≥65536 px (≥32768 for 16F), and for render targets usage must be **exactly**
+  `ShaderRead|RenderTarget` + `storageMode == Private`. RT-alone, RT|ShaderWrite, shared-storage
+  and small RTs fall through to linear. Memoryless window-server attachments and drawables/
+  IOSurfaces are structurally linear. YCbCr camera copies ARE made compressed (CA.m:4816-4839).
+  `-isCompressed` SPI always returns NO (CA.m:6003). The author's comments (CA.m:4360-4403) say
+  compression is deliberate: "compressed they read in half the time", offscreen backdrop/blur
+  targets (832x1792, 896x1856, 448x960) already go through it, "~14 GB/s at the memory's ceiling".
+- **Entry point**: `hakios_metal_texture_new_compressed` (`c_api.cpp:740-748`) — the ONLY setter of
+  `desc.compressed`; called from CA.m:4659-4661 when `hm_compress` passes.
+- **Layout**: `texture.cpp:391-444` — `l.ubwc=true; TILE6_3; fdl6_layout` (Mesa fdl, present at
+  `.hakios/xnu-deps/build/mesa/mesa-25.0.7`), ONE buffer of `l.size` (metadata at offset 0, CPU-
+  zeroed at :431, pixels after), flag geometry stored on Texture (`ubwcOffset_/Pitch_/LayerSize_/
+  LogW_/LogH_`). Non-compressed color RTs get **linear rows** (`plan()` :333-338, `texturePitch`
+  :182-185) — that is the 33 MB/pass cost.
+- **Draw path already honors `Texture::compressed()`**: `mrtWords()` `render.cpp:103-122`
+  (TILE6_3/WZYX + flag addr/pitch), MRT flag buffer regs `:1428`, **`RB_RENDER_CNTL.FLAG_MRTS`
+  bitmask `:1447-1454`** (the A6XX UBWC-write enable; LOSSLESSCOMPEN is A7XX-only), 2D clears
+  `:814-817`, blit dsts `:2354-2358` and `:2669-2676`, gmem blit flag dst, A640 window-size
+  exemption `:1885`. Depth flag buffer deliberately zeroed `:1414`.
+- **Sampling**: `buildSampledDescriptor` ubwc branch `texture.cpp:753-763` (TEX_CONST flag dwords).
+- **Kernel needs NOTHING**: all UBWC intelligence is userspace; kernel provides gemNew/VA-alloc/
+  SMMU-map/CPU-mapping/GET_PARAMs (swizzle 6, macrotile 0, HBB 15 — `drivers/board/adreno.c:3861-3899`,
+  ABI in `drivers/iokit/BoardGPU.cpp`). No flag-buffer API exists or is needed (single-BO design).
+- **Tests exist**: `components/metal/plugin/tests/ubwc_test.cpp` (FakeGpu-validated).
+- **Mesa reference** (for any register question): `.hakios/xnu-deps/build/mesa/mesa-25.0.7`,
+  a6xx UBWC write enable = `RB_RENDER_CNTL @0x8801 FLAG_DEPTH(bit14)|FLAG_MRTS(bits16-23)`
+  (`fd6_gmem.cc:488-545`); metadata at BO start, `needs_ubwc_clear` before first write
+  (`fd6_blitter.cc:483-555`); full register sequence in the mesa-ref agent report.
 
-**Milestone 3: coverage and fallbacks** — formats beyond RGBA8, compute-write targets, multisample,
-correct fallback to linear when UBWC layout is unavailable; corruption testing.
+**Multi-faceted cost data from existing "frame sampled" logs** (the problem is not one thing):
+- backboardd home screen: full-screen 1600x2560 GMEM pass with **82–106 draws = 7.3–8.0 ms**,
+  scaling with draw count (a 13-draw full-screen GMEM pass is 0.76 ms; 40–55-draw full-screen
+  SYSMEM passes are 0.3–0.5 ms) — overdraw/blending + draw overhead, target compressed-ness unknown.
+- MercuryPosterExtension (wallpaper): tiny **400x640 pass = 13.54 ms** — ALU-bound shader
+  ("fluidity" SDF), not bandwidth.
+- Sonolus game: full-screen **2560x1600 SYSMEM pass = 9.71 ms** (game targets don't get GMEM).
+- Existing diagnostics already available: `metal_fps=draws` prints per-draw program name + time
+  for buffers of 20+ passes (app open/close) as `timeline: buffer N pass M: X us over WxH: name`;
+  `hakios_metal_cb_pass_sysmem_why()` captures per-pass sysmem refusal reasons (stored in
+  `slowest[].why` but NOT printed in the "frame sampled" line — small print-side gap).
 
-**Later stages (not started):**
-- Async pipeline compilation (architecture change in the plugin); consulting Apple's binary archives
-  ("none is consulted, the AIR is compiled here"); expanding seed coverage by driving wallpapers and
-  transitions through their ranges on a `pull=1` boot with `RC_JOBS=darwin/userland/rc.jobs.fps`, then
-  re-pulling.
-- Honor purgeable textures (memory pressure → jetsam kills). Thermal limit evaluation (safety-careful).
-- Depth/stencil GMEM: deprioritized (see baseline).
+## The plan (revised 2026-12-25 evening, supersedes the earlier milestone list)
+
+**Step 1 (now, no code change): instrumented profile boot.** Build a test image = daily config +
+`metal_fps=draws`, root image with `RC_JOBS=darwin/userland/rc.jobs.fps` (automated swipes/taps =
+reproducible load incl. app open → 20+ pass buffers → per-draw listings). Boot it (autonomous
+testing authorized by user 2026-12-25; `fastboot boot` is ephemeral — `boot_a` keeps the daily
+image, plain `fastboot reboot` restores it). Capture `logs/profile.log.live.*` snapshots, analyze
+with `darwin/tools/frames.py` + grep `timeline:`/`frame sampled` lines. Questions to answer:
+which targets do the 7-8 ms passes write into (compressed or linear), which programs dominate,
+what the wallpaper 13.5 ms shader is.
+
+**Step 2: based on step-1 data, widen `hm_compress` policy safely** (the likely candidates:
+RT|ShaderWrite targets that are only ever drawn into — needs a guard since compute writes to
+compressed are refused; memoryless main-pass attachments — check whether the recycled pool memory
+(`hm_memoryless_take`, CA.m:4425+) could host a UBWC layout with flag region zeroing; the
+window-server main pass RGBA16F attachment is the suspected 33 MB/frame writer). Any widening
+gets a boot arg so it can be A/B'd and reverted (`metal_noubwc` already exists as the off switch).
+
+**Step 3: print-side gap** — add the captured `slowest[].why` (sysmem refusal reason) and
+target compressed-ness to the "frame sampled" line (CA.m:7860-7868) so future logs self-explain.
+
+**Later stages (unchanged):** async pipeline compilation; consulting Apple's binary archives;
+seed coverage expansion via rc.jobs.fps + pull=1; purgeable textures; thermal evaluation;
+wallpaper ALU shader cost (13.5 ms at 400x640) and game sysmem passes (9.7 ms) as separate items.
+Depth/stencil GMEM stays deprioritized.
 
 ## Build / test loop (cheap iteration — root image only, no reinstall, no data wipe)
 
