@@ -1314,7 +1314,7 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
         info.external_attr = mode << 16
         file_size = os.path.getsize(full)
         if compress_type == zipfile.ZIP_STORED:
-            with open(full, "rb") as src, zf.open(info, "w", force_zip64=(file_size >= 0xFFFFFFFF)) as dst:
+            with open(full, "rb") as src, zf.open(info, "w", force_zip64=(file_size > zipfile.ZIP64_LIMIT)) as dst:
                 shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
         else:
             with open(full, "rb") as fh:
