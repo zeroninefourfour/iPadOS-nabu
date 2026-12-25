@@ -244,6 +244,16 @@ offmode_info(void)
 	y += 12 * s;
 	offmode_rect(0, y, SCREEN.width, 7 * s, 0);
 	offmode_text(line, SCREEN.width / 2 - w / 2, y, s, 0x00ffffff);
+
+	/* the way out, on the screen itself: volume up starts the system */
+	{
+		static const char hint[] = "VOL+ STARTS";
+		uint32_t hw = (uint32_t)(sizeof(hint) - 1) * 6 * s;
+
+		y += 12 * s;
+		offmode_rect(0, y, SCREEN.width, 7 * s, 0);
+		offmode_text(hint, SCREEN.width / 2 - hw / 2, y, s, 0x00808080);
+	}
 }
 
 static void

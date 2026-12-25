@@ -1,7 +1,7 @@
 /* Part of the loader (included by loader.c, not compiled alone): the menu shown when HakiOS starts. Volume moves, power chooses. */
 /* ------------------------------------------------------------------------ */
 
-#define BOOT_MENU_WINDOW_MS     400
+#define BOOT_MENU_WINDOW_MS     3000
 #define BOOT_MENU_PM_VOL_UP     0x0c5u
 #define BOOT_MENU_SCAN_DOWN     0x02
 #define BOOT_MENU_SCAN_POWER    0x0102
