@@ -239,6 +239,14 @@ Benchmark harness (automated gestures, no human needed):
   tanks the benchmark to ~20 fps (vs ~34) regardless of plugin binary — cost ~40% and looked like
   a source regression for hours. Never drop `adreno_llcc=1` from test images to fit the 607-byte
   cmdline; drop/shorten a profiling arg instead (`metal_fps=1` keeps the verdict print).
+- **Long fastboot commands wedge the device** (2026-12-25): `fastboot getvar all` wedged the Xiaomi
+  ABL, repeated `oem log` pulls wedged xnuloader — both single-threaded command loops, both needed
+  a physical power-cycle. Keep commands short; never let a timeout kill a transfer mid-stream.
+- **Charging (2026-12-25)**: ABL `off-mode-charge:0` (never charges while off); PC port = SDP =
+  500 mA hard limit; the system's GPU never sleeps, so booting at low battery with a charger
+  connected drains. Fixed in the loader (commit `5772e8ad`, on boot_a as `build/hakios-loader1.img`):
+  ≤15% + charger → loader's own charging screen first (Vol+ starts the system). **Android is alive
+  in slot _b** — boot menu (hold Vol+, 3 s window) → ANDROID dual-boots.
 - `fastboot boot` does not work from the xnuloader state (`unknown command`): `fastboot reboot
   bootloader` first, wait for serial `1e23747a`, then `fastboot boot`.
 - TWRP recovery image: `~/Downloads/V4-MODDED-TWRP-WINDOWS.img`; adb shell is root.
