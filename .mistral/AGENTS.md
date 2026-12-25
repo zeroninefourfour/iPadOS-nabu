@@ -2,7 +2,7 @@
 
 Living document for the performance work on the Xiaomi Pad 5 (nabu) HakiOS port.
 Full evidence and log analysis: `logs/diagnostics-18.6.2-2026-12-24.md` (gitignored, local only).
-Last updated: 2026-12-25.
+Last updated: 2026-12-25 (late — M1 result + no-LLCC artifact).
 
 ## Current state
 
@@ -129,7 +129,46 @@ policy safely":
   `hakios_metal_cb_pass_sysmem_why()` captures per-pass sysmem refusal reasons (stored in
   `slowest[].why` but NOT printed in the "frame sampled" line — small print-side gap).
 
-## The plan (revised 2026-12-25 evening; step 1 DONE — see SMOKING GUN above; execute M1 scope next)
+## M1 RESULT 2026-12-25 late (implemented, tested — PERFORMANCE-NEUTRAL, patch reverted)
+
+The M1 scope above was implemented as an uncommitted patch (3 files: `hakios_metal.h`,
+`c_api.cpp` +3 helpers `hakios_metal_texture_is_compressed/bytes/zero_flags`, `HakiosMetalCA.m`:
+`hm_compress_memoryless_ok()` behind boot arg `metal_ubwc_memoryless=1`, pool key/bytes gain the
+compressed bit, flag region zeroed on pool take). It **worked mechanically**: verdicts flipped
+(56× `1600x2560 format 80 usage 0x5 storage 3 memoryless: compressed (UBWC)`), zero crashes, zero
+"compressed texture was not made" fallbacks, across five boots.
+
+**But it gained nothing.** Clean A/B with `adreno_llcc=1` + `metal_fps=1` (burst analyzer, biggest
+burst, rc.jobs.fps harness): p5b (arg off) **33.7 fps** vs p7 (arg on) **33.8 fps** — within noise.
+Conclusion: the A640's CCU almost certainly already absorbs the main-pass write bandwidth; UBWC
+pays off on repeated tile read-modify-write (blend overdraw), not on a write-once/present-once
+full-screen stream. **The patch was reverted** (`git checkout 68428f5c -- <3 files>`); the
+diagnostic verdict print (commit `68428f5c`) is kept — proven safe in every configuration.
+
+### The 20-fps mystery (solve before any future A/B): the no-LLCC artifact
+
+Mid-testing, new-plugin boots benchmarked at 20.0–20.1 fps vs 33.5–34.0 for all old-plugin boots
+and the plugin binary looked guilty. It was **the boot cmdline**: the p4/m1 test images had dropped
+`adreno_llcc=1` to fit `metal_ubwc_memoryless=1` under the 607-byte kernel-cmdline limit. With
+`metal_fps` instrumentation active (CB profiling on every command buffer) and **no LLCC**, fps
+tanks to ~20 regardless of plugin binary. Evidence (burst analyzer, biggest burst):
+
+| boot | plugin | adreno_llcc | metal_fps | fps |
+|---|---|---|---|---|
+| bench | old | ✗ | ✗ | 33.5 |
+| bench2 | old | ✓ | ✗ | 33.9 |
+| profile2/3, p3b | old+diag | ✓ | draws | 33.6–34.0 |
+| p4, m1 | new (M1) | **✗** | draws | **20.0 / 20.1** |
+| p5 | new (M1) | ✓ | draws | 33.6 |
+| p6 | new (M1) | ✓ | ✗ | 33.8 |
+| p5b / p7 | new (M1) | ✓ | 1 | 33.7 / 33.8 (UBWC off/on) |
+
+**Trap: never drop `adreno_llcc=1` from benchmark images.** If cmdline space runs out, drop a
+profiling arg instead, or shorten `metal_fps=draws` to `metal_fps=1` (any `metal_fps` value keeps
+`hm_fps_on()` true — strstr — so the verdict print still fires; `=draws` only adds per-draw timing).
+Logs: `logs/p5.log`, `p6.log`, `p5b.log`, `p7.log` (all with `.live.*` snapshots).
+
+## The plan (revised 2026-12-25 late; M1 tested NEUTRAL and reverted — pivot to the cost centers below)
 
 ~~Step 1 (instrumented profile boot)~~ **DONE** — three autonomous profile boots ran
 (`logs/profile.log`, `logs/profile2.log`, `logs/profile3.log`; the diagnostic patch went in before
@@ -138,8 +177,25 @@ the third). frames.py numbers stayed consistent with baseline (54.6 fps / 9 gaps
 open/close) which the automated gestures never triggered, and GMEM passes list per-draw as 0 us.
 The texture-verdict print is what cracked the case (see SMOKING GUN).
 
-seed coverage expansion via rc.jobs.fps + pull=1; purgeable textures; thermal evaluation;
-wallpaper ALU shader cost (13.5 ms at 400x640) and game sysmem passes (9.7 ms) as separate items.
+~~Step 2 (M1: UBWC for the memoryless main-pass attachment)~~ **DONE, NEGATIVE** — implemented,
+verified working (verdict flip, pool recycles UBWC shapes, zero crashes in 5 boots), measured
+**performance-neutral** in a clean A/B (33.7 vs 33.8 fps), reverted. See M1 RESULT above.
+
+**Next targets, by expected value:**
+1. **Wallpaper ALU shader** — MercuryPosterExtension's 400x640 "fluidity" SDF pass costs
+   **13.54 ms** (ALU-bound, not bandwidth). The author already has `hm_poster_half` /
+   `hm_poster_divisor` downscaling machinery for multisample poster targets (CA.m:4666-4674) —
+   extend the same idea to this pass (render at 1/2 or 1/4 and upscale), or simplify the SDF.
+   Biggest single identified cost center.
+2. **Draw-count scaling in the full-screen GMEM pass** — 82–106 draws = 7.3–8.0 ms while a
+   13-draw full-screen GMEM pass is 0.76 ms; 40–55-draw full-screen SYSMEM passes are 0.3–0.5 ms.
+   Find what the 82–106 draws are (per-draw program timings need a 20+-pass buffer — trigger an
+   app open/close during a `metal_fps=draws` boot, or use `metal_gmem=0` so sysmem per-draw
+   timing works, CA.m:7068 comment) and batch/cull them.
+3. **Game sysmem passes** — Sonolus full-screen 2560x1600 SYSMEM pass = 9.71 ms (game targets
+   don't get GMEM; find out why via `hakios_metal_cb_pass_sysmem_why()` and print the `why`).
+4. Async pipeline compilation; thermal limit evaluation (83.7 °C under load, safety-careful);
+   seed coverage expansion via rc.jobs.fps + pull=1; purgeable textures.
 Depth/stencil GMEM stays deprioritized.
 
 ## Build / test loop (cheap iteration — root image only, no reinstall, no data wipe)
@@ -179,6 +235,10 @@ Benchmark harness (automated gestures, no human needed):
 - **Stale-log trap**: after a loader return, the loader serves the previous boot's RAM log. Always
   verify freshness: md5 never seen before, no `== END OF LOG ==`, uptime small and growing, epoch
   matches the image you think is running.
+- **No-LLCC benchmark artifact (2026-12-25)**: `metal_fps` instrumentation without `adreno_llcc=1`
+  tanks the benchmark to ~20 fps (vs ~34) regardless of plugin binary — cost ~40% and looked like
+  a source regression for hours. Never drop `adreno_llcc=1` from test images to fit the 607-byte
+  cmdline; drop/shorten a profiling arg instead (`metal_fps=1` keeps the verdict print).
 - `fastboot boot` does not work from the xnuloader state (`unknown command`): `fastboot reboot
   bootloader` first, wait for serial `1e23747a`, then `fastboot boot`.
 - TWRP recovery image: `~/Downloads/V4-MODDED-TWRP-WINDOWS.img`; adb shell is root.
