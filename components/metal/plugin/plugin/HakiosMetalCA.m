@@ -4620,6 +4620,17 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	}
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
+	if (hm_fps_on() && [descriptor width] * [descriptor height] >= 500000) {
+		static volatile int told;
+
+		if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 60) {
+			hm_print("fps: a texture of %lux%lu, format %lu, usage %#lx, storage %lu%s: %s\n",
+				 (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+				 (unsigned long)[descriptor pixelFormat], (unsigned long)usage,
+				 (unsigned long)[descriptor storageMode], memoryless ? " memoryless" : "",
+				 hm_compress(descriptor, usage) ? "compressed (UBWC)" : "linear");
+		}
+	}
 	if ((usage & MTLTextureUsageRenderTarget) != 0 && [descriptor width] * [descriptor height] > 4200000) {
 		static volatile int told;
 
